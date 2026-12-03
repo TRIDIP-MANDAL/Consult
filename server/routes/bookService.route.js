@@ -4,6 +4,8 @@ import {
   getServiceById,
   getAllServices,
   updateService,
+  payAndBook,
+  getAvailabilityData
 } from "../controller/bookService.controller.js";
 import { protect, userRoute } from "../middleware/protectRoute.js";
 
@@ -22,5 +24,6 @@ bookService.get("/getall", protect, userRoute, getAllServices);// later
 // MENTOR → update status (INITIATED→SCHEDULED|CANCELED, SCHEDULED→ONGOING, ONGOING→DONE)
 // ADMIN  → update any field freely
 bookService.patch("/update/:id", protect, userRoute, updateService);
-
+bookService.post("/pay-book",protect,userRoute,payAndBook);
+bookService.get("/get-availability/:id", getAvailabilityData);
 export default bookService;

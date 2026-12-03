@@ -1,0 +1,420 @@
+import { createAuditLog, sendMail } from '../lib/others.js';
+import {
+  findMentorById,
+  findUserEmailById,
+  createService as repoCreateService,
+  findServiceById,
+  findServiceByIdSimple,
+  findAllServices as repoFindAllServices,
+  updateService as repoUpdateService,
+  updateServiceOrderId,
+  findServicesByFilter
+} from '../repository/bookService.repository.js';
+import {
+  ValidationError,
+  NotFoundError,
+  ForbiddenError,
+} from '../exception/AppError.js';
+import { createOrder } from '../repository/order.repository.js';
+import { initiateTrnsctn } from './payment.service.js';
+import prisma from '../model/db.js';
+
+// ─── Mail helper ──────────────────────────────────────────────────────────────
+
+const formatDatePart = (d) => {
+  if (!d) return 'N/A';
+  const date = new Date(d);
+  return `${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear().toString().slice(-2)}`;
+};
+
+const formatTimePart = (t) => {
+  if (!t) return 'N/A';
+  return new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).toLowerCase();
+};
+
+const sendSessionUpdateMail = async ({ recipientId, existing, updateData, updatedByName, purpose }) => {
+  const result = await findUserEmailById(recipientId);
+  if (!result?.email) return;
+
+  console.log('Rslt of msn email dhundo ', result);
+
+  const prev_date = formatDatePart(existing.scheduled_date);
+  const crnt_date = formatDatePart(updateData.scheduled_date || existing.scheduled_date);
+  const prev_time = formatTimePart(existing.scheduled_time);
+  const crnt_time = formatTimePart(updateData.scheduled_time || existing.scheduled_time);
+  const prev_dur = existing.duration ? `${existing.duration} min` : 'N/A';
+  const crnt_dur = (updateData.duration || existing.duration) ? `${(updateData.duration || existing.duration)} min` : 'N/A';
+  const prev_cost = existing.cost !== undefined && existing.cost !== null ? `${existing.cost} ${existing.currency || 'INR'}` : 'N/A';
+  const resolvedCost = updateData.cost !== undefined ? updateData.cost : existing.cost;
+  const crnt_cost = resolvedCost !== undefined && resolvedCost !== null
+    ? `${resolvedCost} ${existing.currency || 'INR'}` : 'N/A';
+
+  const tableHTML = `
+    <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse; width: 100%; max-width: 600px; margin-top: 16px; font-family: sans-serif;">
+      <thead>
+        <tr style="background-color: #f3f4f6;">
+          <th style="text-align: left;">Field</th>
+          <th style="text-align: left;">Previous session data</th>
+          <th style="text-align: left;">Current session data</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Date</strong></td><td>${prev_date}</td><td>${crnt_date}</td></tr>
+        <tr><td><strong>Time</strong></td><td>${prev_time}</td><td>${crnt_time}</td></tr>
+        <tr><td><strong>Duration</strong></td><td>${prev_dur}</td><td>${crnt_dur}</td></tr>
+        <tr><td><strong>Cost</strong></td><td>${prev_cost}</td><td>${crnt_cost}</td></tr>
+      </tbody>
+    </table>
+  `;
+
+  let mailBody = '';
+  let mailHTML = '';
+  let mailSubject = '';
+
+  switch (purpose) {
+    case 'mntr_aprvl':
+      mailBody = `Dear customer, your session with ${updatedByName} is approved. Make the payment for this session to continue further.\n\nChanges:\nDate: ${prev_date} -> ${crnt_date}\nTime: ${prev_time} -> ${crnt_time}\nDuration: ${prev_dur} -> ${crnt_dur}\nCost: ${prev_cost} -> ${crnt_cost}`;
+      mailHTML = `<p>Dear customer, your session with <strong>${updatedByName}</strong> is approved. Make the payment for this session to continue further.</p>${tableHTML}`;
+      mailSubject = `Session with Mentor ${updatedByName} is Approved!`;
+      break;
+
+    case 'infrm_mentor':
+      mailBody = `Dear mentor, your session with ${updatedByName} is updated. Kindly approve this session to continue further.\n\nChanges:\nDate: ${prev_date} -> ${crnt_date}\nTime: ${prev_time} -> ${crnt_time}\nDuration: ${prev_dur} -> ${crnt_dur}\nCost: ${prev_cost} -> ${crnt_cost}`;
+      mailHTML = `<p>Dear mentor, your session with <strong>${updatedByName}</strong> is updated. Kindly approve this session to continue further.</p>${tableHTML}`;
+      mailSubject = `Session with User ${updatedByName} is Updated!`;
+      break;
+
+    case 'infrm_user':
+      mailBody = `Dear customer, your session with ${updatedByName} is updated. Please wait for mentor approval.\n\nChanges:\nDate: ${prev_date} -> ${crnt_date}\nTime: ${prev_time} -> ${crnt_time}\nDuration: ${prev_dur} -> ${crnt_dur}\nCost: ${prev_cost} -> ${crnt_cost}`;
+      mailHTML = `<p>Dear customer, your session with <strong>${updatedByName}</strong> is updated. Please wait for mentor approval.</p>${tableHTML}`;
+      mailSubject = `Session with Mentor ${updatedByName} is Updated!`;
+      break;
+
+    case 'cancel_by_user':
+      mailBody = `Dear mentor, your session with ${updatedByName} has been canceled by the user. No further action is needed.`;
+      mailHTML = `<p>Dear mentor, your session with <strong>${updatedByName}</strong> has been <strong>canceled</strong> by <strong>${updatedByName}</strong>. No further action is needed.</p>`;
+      mailSubject = `Session with User ${updatedByName} has been Canceled`;
+      break;
+
+    case 'cancel_by_mentor':
+      mailBody = `Dear customer, your session with ${updatedByName} has been canceled by the mentor. Please reach out if you have any questions.`;
+      mailHTML = `<p>Dear customer, your session with <strong>${updatedByName}</strong> has been <strong>canceled</strong> by <strong>${updatedByName}</strong>. Please reach out if you have any questions.</p>`;
+      mailSubject = `Session with Mentor ${updatedByName} has been Canceled`;
+      break;
+  }
+
+  sendMail(result.email, mailSubject, mailBody, mailHTML);
+};
+
+const createServiceRequest = async ({ authUser, mentorId, duration, scheduled_date, scheduled_time, cost, currency, ip }) => {
+  if (!mentorId) throw new ValidationError('mentorId is required.');
+
+  if (!duration || !scheduled_date || !scheduled_time) {
+    throw new ValidationError('duration, scheduled_date, and scheduled_time are required.');
+  }
+
+  const mentor = await findMentorById(mentorId);
+  if (!mentor || !mentor.active_mentor) {
+    throw new NotFoundError('Mentor not found or not a registered mentor.');
+  }
+
+  if (String(authUser.id) === String(mentorId)) {
+    throw new ValidationError('You cannot book a session with yourself.');
+  }
+
+  const service = await repoCreateService({
+    mentor_id: BigInt(mentorId),
+    user_id: BigInt(authUser.id),
+    duration: String(duration),
+    scheduled_date: new Date(scheduled_date),
+    scheduled_time: new Date(scheduled_time),
+    cost: cost ?? 0,
+    currency: currency ?? 'INR',
+    status: 'INITIATED',
+  });
+
+  createAuditLog({
+    table_name: 'Consultancy_service',
+    record_id: service.id,
+    action: 'CREATE',
+    user_id: authUser.id,
+    role: authUser.role || 'USER',
+    ip_address: ip
+  });
+
+  sendMail(
+    mentor.user.email,
+    'New Service Request',
+    `You have received a new service request from ${authUser.full_name}.`
+  );
+
+  return service;
+};
+
+const getServiceById = async ({ id, authUser }) => {
+  const service = await findServiceById(id);
+  if (!service) throw new NotFoundError('Service booking not found.');
+
+  const isMentor = String(service.mentor_id) === String(authUser.id);
+  const isUser = String(service.user_id) === String(authUser.id);
+  const isAdmin = authUser.role === 'ADMIN';
+
+  if (!isMentor && !isUser && !isAdmin) {
+    throw new ForbiddenError('You are not authorized to view this booking.');
+  }
+
+  return service;
+};
+
+const getAllServices = async ({ authUser, query }) => {
+  const page = Math.max(parseInt(query.page, 10) || 1, 1);
+  const limit = Math.max(parseInt(query.limit, 10) || 10, 1);
+  const status = query.status?.toString().trim().toUpperCase() || null;
+
+  const where = {};
+  switch (authUser.role) {
+    case 'USER':
+      where.user_id = BigInt(authUser.id);
+      break;
+    case 'MENTOR':
+      where.OR = [
+        { user_id: BigInt(authUser.id) },
+        { mentor_id: BigInt(authUser.id) },
+      ];
+      break;
+    case 'ADMIN':
+      if (query.mentor_id) where.mentor_id = BigInt(query.mentor_id);
+      if (query.user_id) where.user_id = BigInt(query.user_id);
+      break;
+  }
+
+  const validStatuses = ['INITIATED', 'SCHEDULED', 'CANCELED', 'DONE', 'ONGOING'];
+  if (status && validStatuses.includes(status)) {
+    where.status = status;
+  } else {
+    where.status = { in: ['INITIATED', 'SCHEDULED', 'ONGOING'] };
+  }
+
+  return repoFindAllServices({ where, page, limit });
+};
+
+const updateService = async ({ id, authUser, body, ip }) => {
+  const existing = await findServiceByIdSimple(id);
+  if (!existing) throw new NotFoundError('Service booking not found.');
+
+  const isMentor = String(existing.mentor_id) === String(authUser.id);
+  const isUser = String(existing.user_id) === String(authUser.id);
+  const isAdmin = authUser.role === 'ADMIN';
+
+  if (!isMentor && !isUser && !isAdmin) {
+    throw new ForbiddenError('You are not authorized to update this booking.');
+  }
+
+  const { duration, scheduled_date, scheduled_time, rating, opinion, approved_by_mentor, cost, status } = body;
+  console.log('request body update ', body);
+  const updateData = {};
+
+  // ─── CANCEL ──────────────────────────────────────────────────────────────
+  if (status === 'CANCELED') {
+    if (!isUser && !isMentor && !isAdmin) {
+      throw new ForbiddenError('You are not authorized to cancel this booking.');
+    }
+    if (existing.status !== 'INITIATED') {
+      throw new ForbiddenError(
+        `Only sessions in INITIATED status can be canceled. Current status: ${existing.status}.`
+      );
+    }
+
+    updateData.status = 'CANCELED';
+    const updated = await repoUpdateService(id, updateData);
+
+    createAuditLog({
+      table_name: 'Consultancy_service',
+      record_id: updated.id,
+      action: 'UPDATE',
+      previous_data: existing,
+      updated_data: updateData,
+      user_id: authUser.id,
+      role: authUser.role,
+      ip_address: ip
+    });
+
+    if (isUser && !isMentor) {
+      sendSessionUpdateMail({ recipientId: existing.mentor_id, existing, updateData, updatedByName: authUser.name, purpose: 'cancel_by_user' });
+    } else if (isMentor) {
+      sendSessionUpdateMail({ recipientId: existing.user_id, existing, updateData, updatedByName: authUser.name, purpose: 'cancel_by_mentor' });
+    }
+
+    return updated;
+  }
+  // ─────────────────────────────────────────────────────────────────────────
+
+  if (isAdmin) {
+    if (duration !== undefined) updateData.duration = String(duration);
+    if (scheduled_date !== undefined) updateData.scheduled_date = new Date(scheduled_date);
+    if (scheduled_time !== undefined) updateData.scheduled_time = new Date(scheduled_time);
+    if (approved_by_mentor !== undefined) updateData.approved_by_mentor = approved_by_mentor;
+    if (cost !== undefined) updateData.cost = cost;
+  } else if (isUser && !isMentor) {
+    if (
+      (duration !== undefined || scheduled_date !== undefined || scheduled_time !== undefined) &&
+      existing.status !== 'INITIATED'
+    ) {
+      throw new ForbiddenError('You can only reschedule a booking while it is in INITIATED status.');
+    }
+    if (duration !== undefined) updateData.duration = String(duration);
+    if (scheduled_date !== undefined) updateData.scheduled_date = new Date(scheduled_date);
+    if (scheduled_time !== undefined) updateData.scheduled_time = new Date(scheduled_time);
+    if (cost !== undefined) updateData.cost = cost;
+    updateData.approved_by_mentor = false;
+
+    if (rating !== undefined || opinion !== undefined) {
+      if (existing.status !== 'DONE') {
+        throw new ForbiddenError('You can only rate/review a session after it is completed (DONE).');
+      }
+      if (rating !== undefined) updateData.rating = rating;
+      if (opinion !== undefined) updateData.opinion = opinion;
+    }
+    sendSessionUpdateMail({ recipientId: existing.mentor_id, existing, updateData, updatedByName: authUser.name, purpose: 'infrm_mentor' });
+  } else if (isMentor && authUser.role === 'MENTOR') {
+    if (cost !== undefined) updateData.cost = cost;
+    if (duration !== undefined) updateData.duration = String(duration);
+    if (scheduled_date !== undefined) updateData.scheduled_date = new Date(scheduled_date);
+    if (scheduled_time !== undefined) updateData.scheduled_time = new Date(scheduled_time);
+
+    if (approved_by_mentor == true && existing.approved_by_mentor == false) {
+      updateData.approved_by_mentor = true;
+      sendSessionUpdateMail({ recipientId: existing.user_id, existing, updateData, updatedByName: authUser.name, purpose: 'mntr_aprvl' });
+    } else {
+      sendSessionUpdateMail({ recipientId: existing.user_id, existing, updateData, updatedByName: authUser.name, purpose: 'infrm_user' });
+    }
+  }
+
+  if (Object.keys(updateData).length === 0) {
+    throw new ValidationError('No valid fields provided for update.');
+  }
+
+  const updated = await repoUpdateService(id, updateData);
+
+  createAuditLog({
+    table_name: 'Consultancy_service',
+    record_id: updated.id,
+    action: 'UPDATE',
+    previous_data: existing,
+    updated_data: updateData,
+    user_id: authUser.id,
+    role: authUser.role,
+    ip_address: ip
+  });
+
+  return updated;
+};
+
+const isCollidingSession = async (sessionId, userId_1, userId_2, time, duration ) => {
+
+  // check for all the scheduled and ongoing sessions for both users. if any timing is colliding then simply need to provide the list of timings those need session, show available slots via any diagram. and also add a button to see available slots.
+   // get the time of that session ind(sessionId, mentorId: userId OR useerId: userId)
+   // get time of all the other sessions, and check with which session is overlapping
+   // send the user, who has sent the update request send him the notification
+}
+
+const gatAvailabilityData = async (userId)=>{
+  return findServicesByFilter(userId);
+}
+// ─── payBookService ───────────────────────────────────────────────────────────
+// Pay & Book flow for a consultancy session:
+// 1. Guard: session must be INITIATED + mentor-approved + not already paid
+// 2. Guard: prevent duplicate Order on double-click
+//    (block if an existing PENDING order is already linked)
+// 3. Atomically: create Order + link service.order_id in one DB transaction
+// 4. Call Paytm initiateTrnsctn — uses Order.public_id externally (never internal PK)
+// 5. Return { txnToken, order_public_id, mid } to client
+
+const payBookService = async (sessionId, authUser, ip) => {
+  const service = await findServiceByIdSimple(sessionId);
+  if (!service) throw new NotFoundError('Service booking not found.');
+
+  if (String(service.user_id) !== String(authUser.id) && authUser.role !== 'ADMIN') {
+    throw new ForbiddenError('You are not authorized to pay for this booking.');
+  }
+
+  if (!service.approved_by_mentor) {
+    throw new ValidationError('Session is not yet approved by the mentor.');
+  }
+  if (service.status !== 'INITIATED') {
+    throw new ValidationError(`Session cannot be paid in status: ${service.status}.`);
+  }
+  if (service.payment_done) {
+    throw new ValidationError('This session is already paid.');
+  }
+
+  if (service.cost === 0) { // need to discuss, let them book it and do it for free
+    // const updated = await prisma.consultancy_service.update({
+    //   where: { id: service.id },
+    //   data: { status: 'SCHEDULED' },
+    // });
+    // return ;   will check this flow carefully
+  }
+
+  if (service.order_id) {
+    const existingOrder = await prisma.order.findUnique({
+      where: { id: service.order_id },
+      select: { status: true, public_id: true },
+    });
+    if (existingOrder && existingOrder.status === 'PENDING') {
+      throw new ValidationError('A payment is already in progress for this session. Please let it be completed before retrying.');
+    }
+    // If FAILED → fall through and create a fresh order (old one was detached by callback handler)
+  }
+
+  let order;
+  await prisma.$transaction(async (tx) => {
+    order = await tx.order.create({
+      data: {
+        user_id: BigInt(authUser.id),
+        order_type: 'CONSULTANCY_SERVICE',
+        amount: service.cost,
+        currency: service.currency,
+        status: 'PENDING',
+      },
+    });
+
+    await tx.consultancy_service.update({
+      where: { id: service.id },
+      data: { order_id: order.id },
+    });
+  });
+
+  const txnToken = await initiateTrnsctn(
+    order.amount,
+    order.currency,
+    order.public_id,
+    authUser.id,
+  );
+
+  createAuditLog({
+    table_name: 'Order',
+    record_id: order.id,
+    action: 'CREATE',
+    user_id: authUser.id,
+    role: authUser.role,
+    ip_address: ip,
+  });
+
+  // create audit log for update in consultncy service
+
+  return {
+    txnToken,
+    order_public_id: order.public_id,
+    amount: order.amount // client uses this to track / display
+  };
+};
+
+export {
+  createServiceRequest,
+  getServiceById,
+  getAllServices,
+  updateService,
+  payBookService,
+  gatAvailabilityData
+};
