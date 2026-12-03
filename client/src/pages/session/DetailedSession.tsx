@@ -6,6 +6,7 @@ import { callApi } from "../../config/api.ts";
 import { decodeId } from "../../lib/HashIds.ts";
 import { type SessionData, statusColors } from "../../component/cards/Session.tsx";
 import useUser from "../../lib/UserState.ts";
+import MakePayment from "../../component/Payment.tsx";
 
 interface DetailedSessionData extends SessionData {
     approved_by_mentor: boolean;
@@ -31,6 +32,56 @@ interface EditFormState {
     duration: string;
     cost: string;
 }
+
+interface PaymentInit {
+    txnToken: string;
+    order_public_id: string;
+}
+
+const getSessionStartAndEndTime = (
+    scheduledDateStr: string,
+    scheduledTimeStr: string,
+    durationStr: string
+): { startTime: number; endTime: number } | null => {
+    try {
+        const d = new Date(scheduledDateStr);
+        if (isNaN(d.getTime())) return null;
+
+        let hours = 0;
+        let minutes = 0;
+        let seconds = 0;
+
+        if (scheduledTimeStr.includes("T")) {
+            const t = new Date(scheduledTimeStr);
+            if (isNaN(t.getTime())) return null;
+            hours = t.getUTCHours();
+            minutes = t.getUTCMinutes();
+            seconds = t.getUTCSeconds();
+        } else {
+            const parts = scheduledTimeStr.split(":");
+            hours = parseInt(parts[0], 10) || 0;
+            minutes = parseInt(parts[1], 10) || 0;
+            seconds = parseInt(parts[2], 10) || 0;
+        }
+
+        const startTime = Date.UTC(
+            d.getUTCFullYear(),
+            d.getUTCMonth(),
+            d.getUTCDate(),
+            hours,
+            minutes,
+            seconds
+        );
+
+        const durationMinutes = parseInt(durationStr, 10) || 60;
+        const endTime = startTime + durationMinutes * 60 * 1000;
+
+        return { startTime, endTime };
+    } catch {
+        return null;
+    }
+};
+
 
 // ─── Edit Modal ────────────────────────────────────────────────────────────────
 const EditModal: React.FC<{
@@ -197,8 +248,22 @@ const DetailedSession: React.FC = () => {
     const { hash } = useParams<{ hash: string }>();
     const currentUserId = useUser((state) => state.id);
     const currentUserRole = useUser((state) => state.role);
+    const [scriptReady, setScriptReady] = useState<boolean>(false);
+    const [, setInitPymt] = useState<PaymentInit | null>(null);
+    const sessionNumericId = decodeId(hash || "");
+    const [currentTime, setCurrentTime] = useState<number>(() => Date.now());
 
-    const sessionNumericId = decodeId(hash);
+    useEffect(() => {
+        const timer = setInterval(() => {
+            setCurrentTime(Date.now());
+        }, 1000);
+        return () => clearInterval(timer);
+    }, []);
+
+
+    useEffect(() => { // dummy
+        console.log("script Ready ",scriptReady) 
+    },[scriptReady])
 
     useEffect(() => {
         if (!hash) {
@@ -250,7 +315,7 @@ const DetailedSession: React.FC = () => {
 
 
         if (!sessionNumericId || !session) return;
-         console.log("FormData in  handleSaveEdit ", formData)
+        console.log("FormData in  handleSaveEdit ", formData)
         const dateStr = formData.scheduled_date;
         const timeStr = formData.scheduled_time;
 
@@ -271,13 +336,13 @@ const DetailedSession: React.FC = () => {
             setSession(prev =>
                 prev
                     ? {
-                          ...prev,
-                          scheduled_date: res.data.scheduled_date ?? prev.scheduled_date,
-                          scheduled_time: res.data.scheduled_time ?? prev.scheduled_time,
-                          duration: res.data.duration ?? prev.duration,
-                          cost: res.data.cost ?? prev.cost,
-                          approved_by_mentor: false,
-                      }
+                        ...prev,
+                        scheduled_date: res.data.scheduled_date ?? prev.scheduled_date,
+                        scheduled_time: res.data.scheduled_time ?? prev.scheduled_time,
+                        duration: res.data.duration ?? prev.duration,
+                        cost: res.data.cost ?? prev.cost,
+                        approved_by_mentor: false,
+                    }
                     : prev
             );
         }
@@ -292,7 +357,7 @@ const DetailedSession: React.FC = () => {
             });
             if (res?.data) {
                 setSession(prev =>
-                    prev ? { ...prev, approved_by_mentor: true} : prev
+                    prev ? { ...prev, approved_by_mentor: true } : prev
                 );
             }
         } catch (err) {
@@ -320,28 +385,63 @@ const DetailedSession: React.FC = () => {
         }
     };
 
-    const handlePayAndBook = async () =>{
-        if(!session) {
+    const handlePayAndBook = async () => {
+        if (!session) {
             setError("No session data found");
             return;
         }
-          setInitingPymt(true);
-        // call the initiate payment api by sending them some data { amount, crncy, session id}
 
-        try{
-            const res = await callApi("/payment/initiate", "POST", {
-                amount: session.cost,
-                currency: "INR",
-                sessionId: sessionNumericId,
-            });
-            console.log("initiate payment response: ", res);
-            // if (res?.data) {
-            //     setSession(prev => prev ? { ...prev, payment_status: "PENDING" } : prev);
-            // }
-        }catch(err){
-            console.log("Payment Error: ", err.message);
-            setError(err.message);
-        } finally{
+        console.log("Checking session data before paybook ", session)
+        setInitingPymt(true);
+
+        try {
+            const res = await callApi("/bookservice/pay-book", "POST", { sessionId: sessionNumericId, });
+            console.log("initiate payment response: ", res.data);
+             console.log("initiate payment response: ", res);
+
+            if (res?.success) {
+                setInitPymt(res.data);
+                setError(null);
+                const config = {
+                    root: "", // this means exactly where shall the paytm payment pop up rise, if I put "#id_of_element", it will be visible inside that. the "" denotes that it will freeze the background , a pop up will rise.
+                    flow: "DEFAULT",
+                    data: {
+                        orderId: res.data.order_public_id,
+                        token: res.data.txnToken,
+                        tokenType: "TXN_TOKEN",
+                        amount: Number(res.data.amount).toFixed(2)
+                    },
+                    handler: {
+                        transactionStatus: function (paymentStatus) {
+                            console.log("Pymt staus ", paymentStatus);
+                        },
+                        notifyMerchant: function (eventName, data) {
+                            console.log("Paytm UI Event:", eventName, data);
+                        }
+                    }
+                };
+
+                console.log(" Config like ", config);
+
+                // 4. Open the UI overlay
+                const paytmWindow = window as any;
+
+                if (paytmWindow.Paytm && paytmWindow.Paytm.CheckoutJS) { // the Paytm key will be created by the script tag link.
+                    await paytmWindow.Paytm.CheckoutJS.init(config);
+                    paytmWindow.Paytm.CheckoutJS.invoke();
+                }
+                else {
+                    console.log("Error ", res.message);
+                    setError(res.message);
+                }
+            } else {
+                console.log("Error ", res?.message);
+                setError(res?.message || "Payment initiation failed");
+            }
+        } catch (err: any) {
+            console.log("Payment Error: ", err?.message);
+            setError(err?.message || "An unexpected error occurred during payment initiation.");
+        } finally {
             setInitingPymt(false);
         }
     }
@@ -371,8 +471,46 @@ const DetailedSession: React.FC = () => {
         hour: "2-digit", minute: "2-digit",
     });
 
+    const getPayButtonState = (): { label: string; disabled: boolean; active: boolean } => {
+        if (initingPymt) {
+            return { label: "Initiating Payment...", disabled: true, active: false };
+        }
+
+        if (!scriptReady) {
+            return { label: "Loading...", disabled: true, active: false };
+        }
+
+        if (!session.approved_by_mentor) {
+            return { label: "Waiting for Approval", disabled: true, active: false };
+        }
+
+        return {
+            label: `Pay and Confirm ${session.cost} ${session.currency}`,
+            disabled: false,
+            active: true,
+        };
+    };
+
+    const sessionTimes = session
+        ? getSessionStartAndEndTime(session.scheduled_date, session.scheduled_time, session.duration)
+        : null;
+
+    const isCallStatus =
+        session?.status === "SCHEDULED" ||
+        session?.status === "RESCHEDULED" ||
+        session?.status === "ONGOING";
+
+    const isTimeReached = sessionTimes
+        ? currentTime >= sessionTimes.startTime && currentTime < sessionTimes.endTime
+        : false;
+
+    const isJoinEnabled = isCallStatus && (session?.status === "ONGOING" || isTimeReached);
+
     return (
         <>
+            <MakePayment setError={setError} onScriptReady={setScriptReady} />
+
+
             {showEditModal && (
                 <EditModal
                     session={session}
@@ -503,6 +641,40 @@ const DetailedSession: React.FC = () => {
                         <div className="bg-gray-900 border border-gray-800 rounded-2xl p-6 shadow-xl">
                             <h3 className="text-lg font-semibold text-gray-100 mb-4 border-b border-gray-800 pb-3">Actions</h3>
                             <div className="flex flex-wrap gap-4">
+                                {/* Join Button — visible for SCHEDULED / RESCHEDULED / ONGOING */}
+                                {isCallStatus && (
+                                    <a
+                                        href={`/join-session/${hash}`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => {
+                                            if (!isJoinEnabled) {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                            }
+                                        }}
+                                        aria-disabled={!isJoinEnabled}
+                                        tabIndex={isJoinEnabled ? 0 : -1}
+                                        title={
+                                            !isJoinEnabled
+                                                ? sessionTimes && currentTime >= sessionTimes.endTime
+                                                    ? "This session has ended"
+                                                    : "The call will be enabled when the session starts"
+                                                : "Join session (opens in a new tab)"
+                                        }
+                                        className={`px-6 py-2.5 font-semibold rounded-lg shadow-md transition-all inline-flex items-center gap-2 ${
+                                            isJoinEnabled
+                                                ? "bg-violet-600 hover:bg-violet-500 text-white hover:shadow-violet-600/30 cursor-pointer"
+                                                : "bg-gray-800 text-gray-500 border border-gray-700 cursor-not-allowed opacity-60 select-none"
+                                        }`}
+                                    >
+                                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                                        </svg>
+                                        Join
+                                    </a>
+                                )}
+
                                 {/* Cancel Button — only INITIATED sessions */}
                                 {session.status === "INITIATED" && (
                                     <button
@@ -526,21 +698,22 @@ const DetailedSession: React.FC = () => {
                                 )}
 
                                 {/* Pay & Confirm Button — non-mentor only, disabled until approved */}
-                                {!isMentor && !session.payment_done && (
-                                    <button
-                                        onClick={handlePayAndBook}
-                                        disabled={!session.approved_by_mentor}
-                                        className={`ml-auto px-8 py-2.5 font-bold rounded-lg transition-all transform ${
-                                            session.approved_by_mentor
-                                                ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_4px_14px_0_rgba(16,185,129,0.39)] hover:-translate-y-0.5"
-                                                : "bg-gray-700 text-gray-500 cursor-not-allowed opacity-70"
-                                        }`}
-                                    >
-                                        {initingPymt?("Initiating Payment..."):(session.approved_by_mentor
-                                            ? `Pay and Confirm ${session.cost} ${session.currency}`
-                                            : "Waiting for Approval")}
-                                    </button>
-                                )}
+                                {!isMentor && !session.payment_done && (() => {
+                                    const { label, disabled, active } = getPayButtonState();
+                                    return (
+                                        <button
+                                            onClick={handlePayAndBook}
+                                            disabled={disabled}
+                                            className={`ml-auto px-8 py-2.5 font-bold rounded-lg transition-all transform ${
+                                                active
+                                                    ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_4px_14px_0_rgba(16,185,129,0.39)] hover:-translate-y-0.5"
+                                                    : "bg-gray-700 text-gray-500 cursor-not-allowed opacity-70"
+                                            }`}
+                                        >
+                                            {label}
+                                        </button>
+                                    );
+                                })()}
                             </div>
                         </div>
                     )}
