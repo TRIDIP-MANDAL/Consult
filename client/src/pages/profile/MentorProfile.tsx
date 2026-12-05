@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { callApi } from '../../config/api';
-import { encodeId, decodeId } from '../../lib/HashIds';
+import { encodeId, decodeId } from '../../lib/HashIds.ts';
+import Loading from '../../component/Loading.tsx';
+const MentorAvailability = lazy(() => import('./MentorAvailability.tsx'));
 
 interface MentorDetailed {
   id: string;
@@ -39,6 +41,7 @@ export const MentorProfile: React.FC = () => {
   const [mentor, setMentor] = useState<MentorDetailed | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [showAvailability, setShowAvailability] = useState<boolean>(false);
 
   const handleBookSession = () => {
     if (!mentor) {
@@ -244,6 +247,13 @@ export const MentorProfile: React.FC = () => {
           </div>
         </div>
 
+        <div className="mt-8">
+          <button onClick={() => setShowAvailability((prev) => !prev)} className="w-full py-4 bg-gray-800 hover:bg-gray-700 text-white font-bold rounded-xl transition-all duration-300 border border-gray-700">Check availability</button>
+          {showAvailability &&
+            <Suspense fallback={<Loading />}>
+              <MentorAvailability userId={mentor.id} />
+            </Suspense>}
+        </div>
       </div>
     </div>
   );
