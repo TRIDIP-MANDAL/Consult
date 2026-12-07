@@ -50,12 +50,12 @@ const findAllServices = async ({ where, page, limit }) => {
   });
 };
 
-const findServicesByFilter = async ( userId )=>{
+const findServicesByFilter = async (userId) => {
   return prisma.consultancy_service.findMany({
-    where:{
-      OR:[
-        {mentor_id:BigInt(userId)},
-        {user_id:BigInt(userId)}
+    where: {
+      OR: [
+        { mentor_id: BigInt(userId) },
+        { user_id: BigInt(userId) }
       ],
       // less than 2 months days
       scheduled_date: {
@@ -63,11 +63,11 @@ const findServicesByFilter = async ( userId )=>{
         lt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
       },
     },
-    select:{
-      status:true,
-      scheduled_date:true,
-      scheduled_time:true,
-      duration:true
+    select: {
+      status: true,
+      scheduled_date: true,
+      scheduled_time: true,
+      duration: true
     }
   })
 };
@@ -83,16 +83,11 @@ const updateService = async (id, data) => {
   });
 };
 
-
-// ─── updateServiceOrderId ─────────────────────────────────────────────────────
-// Links (or unlinks) an Order to a Consultancy_service row.
-// Used in pay-and-book (set order_id) and cleanup/retry (null it out).
-
 const updateServiceOrderId = async (serviceId, orderId) => {
-    return prisma.consultancy_service.update({
-        where: { id: BigInt(serviceId) },
-        data: { order_id: orderId ? BigInt(orderId) : null },
-    });
+  return prisma.consultancy_service.update({
+    where: { id: BigInt(serviceId) },
+    data: { order_id: orderId ? BigInt(orderId) : null },
+  });
 };
 
 export {

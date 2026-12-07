@@ -7,7 +7,6 @@ import {
   findServiceByIdSimple,
   findAllServices as repoFindAllServices,
   updateService as repoUpdateService,
-  updateServiceOrderId,
   findServicesByFilter
 } from '../repository/bookService.repository.js';
 import {
@@ -15,7 +14,6 @@ import {
   NotFoundError,
   ForbiddenError,
 } from '../exception/AppError.js';
-import { createOrder } from '../repository/order.repository.js';
 import { initiateTrnsctn } from './payment.service.js';
 import prisma from '../model/db.js';
 
@@ -122,6 +120,11 @@ const createServiceRequest = async ({ authUser, mentorId, duration, scheduled_da
     throw new ValidationError('You cannot book a session with yourself.');
   }
 
+  const collision = await collidingSession({ userId: mentorId, date: scheduled_date, time: scheduled_time, duration: duration });
+  if (collision) {
+    throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time} to . Please try another time slot.`);
+  }
+
   const service = await repoCreateService({
     mentor_id: BigInt(mentorId),
     user_id: BigInt(authUser.id),
@@ -214,7 +217,13 @@ const updateService = async ({ id, authUser, body, ip }) => {
   console.log('request body update ', body);
   const updateData = {};
 
-  // ─── CANCEL ──────────────────────────────────────────────────────────────
+  if (scheduled_date || scheduled_time || duration >= 0 || approved_by_mentor) {
+    const collision = await collidingSession({ sessionId: id, userId: existing.mentor_id, date: scheduled_date, time: scheduled_time, duration: duration });
+    if (collision) {
+      throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time}. Please try another time slot.`);
+    }
+  }
+
   if (status === 'CANCELED') {
     if (!isUser && !isMentor && !isAdmin) {
       throw new ForbiddenError('You are not authorized to cancel this booking.');
@@ -247,7 +256,6 @@ const updateService = async ({ id, authUser, body, ip }) => {
 
     return updated;
   }
-  // ─────────────────────────────────────────────────────────────────────────
 
   if (isAdmin) {
     if (duration !== undefined) updateData.duration = String(duration);
@@ -310,15 +318,84 @@ const updateService = async ({ id, authUser, body, ip }) => {
   return updated;
 };
 
-const isCollidingSession = async (sessionId, userId_1, userId_2, time, duration ) => {
+const getSessionInterval = (dateInput, timeInput, durationInput) => {
+  const d = new Date(dateInput);
+  const t = new Date(timeInput);
+  const durationMinutes = Number(durationInput);
 
-  // check for all the scheduled and ongoing sessions for both users. if any timing is colliding then simply need to provide the list of timings those need session, show available slots via any diagram. and also add a button to see available slots.
-   // get the time of that session ind(sessionId, mentorId: userId OR useerId: userId)
-   // get time of all the other sessions, and check with which session is overlapping
-   // send the user, who has sent the update request send him the notification
+  if (Number.isNaN(d.getTime()) || Number.isNaN(t.getTime())) {
+    throw new ValidationError('Invalid scheduled date or time.');
+  }
+  if (!Number.isFinite(durationMinutes) || durationMinutes <= 0) {
+    throw new ValidationError('Session duration must be a positive number of minutes.');
+  }
+
+  const startMs = Date.UTC(
+    d.getUTCFullYear(),
+    d.getUTCMonth(),
+    d.getUTCDate(),
+    t.getUTCHours(),
+    t.getUTCMinutes(),
+    t.getUTCSeconds()
+  );
+  const endMs = startMs + durationMinutes * 60_000;
+
+  return { startMs, endMs };
+};
+
+const isCollision = ({ req_st, req_end, exist_start, exist_end }) => {
+  let req_dt_strt = new Date(req_st);
+  let req_dt_end = new Date(req_st);
+  let ACT_strt = new Date(req_st);
+  let ACT_end = new Date(req_st);
+  if (exist_start <= req_st && req_end <= exist_end) return true;
+  if (req_st <= exist_start && req_end <= exist_end && exist_start < req_end) return true;
+  if (exist_start <= req_st && req_st < exist_end && exist_end <= req_end) return true;
+  if (req_st <= exist_start && exist_end <= req_end) return true;
+  return false;
+
 }
 
-const gatAvailabilityData = async (userId)=>{
+const collidingSession = async ({ sessionId, userId, date, time, duration }) => {
+  const { startMs, endMs } = getSessionInterval(date, time, duration);
+  const upcoming_sessions = await findServicesByFilter(userId);
+
+  for (const existing of upcoming_sessions) {
+    if (existing.status !== 'SCHEDULED' && existing.status !== 'ONGOING') continue;
+    if (sessionId && existing.id && String(existing.id) === String(sessionId)) continue;
+
+    const existingDuration = Number(existing.duration);
+    if (!Number.isFinite(existingDuration) || existingDuration <= 0) continue;
+
+    const { startMs: existingStartMs, endMs: existingEndMs } = getSessionInterval(
+      existing.scheduled_date,
+      existing.scheduled_time,
+      existingDuration
+    );
+
+    // if (startMs < existingEndMs && existingStartMs < endMs) {
+    //   const existingStart = new Date(existingStartMs);
+    //   const existingEnd = new Date(existingEndMs);
+    //   return {
+    //     date: formatDatePart(existingStart),
+    //     time: `${formatTimePart(existingStart)} to ${formatTimePart(existingEnd)}`,
+    //   };
+    // }
+    if (isCollision({ req_st: startMs, req_end: endMs, exist_start: existingStartMs, exist_end: existingEndMs })) {
+      // if (startMs < existingEndMs && existingStartMs < endMs) {
+      const existingStart = new Date(existingStartMs);
+      const existingEnd = new Date(existingEndMs);
+      return {
+        date: formatDatePart(existingStart),
+        time: `${formatTimePart(existingStart)} to ${formatTimePart(existingEnd)}`,
+      };
+    }
+  }
+
+  return null;
+};
+
+const gatAvailabilityData = async (userId) => {
   return findServicesByFilter(userId);
 }
 // ─── payBookService ───────────────────────────────────────────────────────────
@@ -348,13 +425,20 @@ const payBookService = async (sessionId, authUser, ip) => {
     throw new ValidationError('This session is already paid.');
   }
 
-  if (service.cost === 0) { // need to discuss, let them book it and do it for free
+  if (service.cost === 0) { // need to discuss, let them book it and do it for free // is not even possible (because platform fee and transaction fees are applicable). only possible by admin
     // const updated = await prisma.consultancy_service.update({
     //   where: { id: service.id },
     //   data: { status: 'SCHEDULED' },
     // });
     // return ;   will check this flow carefully
   }
+
+  const collision = await collidingSession({ sessionId: sessionId, userId: service.mentor_id, date: service.scheduled_date, time: service.scheduled_time, duration: service.duration });
+  if (collision) {
+    throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time}. Please try another time slot.`);
+  }
+
+  // here need to calculate the total cost including platform fees
 
   if (service.order_id) {
     const existingOrder = await prisma.order.findUnique({
