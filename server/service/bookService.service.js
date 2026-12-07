@@ -213,11 +213,16 @@ const updateService = async ({ id, authUser, body, ip }) => {
     throw new ForbiddenError('You are not authorized to update this booking.');
   }
 
-  const { duration, scheduled_date, scheduled_time, rating, opinion, approved_by_mentor, cost, status } = body;
+  let { duration, scheduled_date, scheduled_time, rating, opinion, approved_by_mentor, cost, status } = body;
   console.log('request body update ', body);
   const updateData = {};
 
   if (scheduled_date || scheduled_time || duration >= 0 || approved_by_mentor) {
+    if (approved_by_mentor) {
+      scheduled_date = scheduled_date || existing.scheduled_date;
+      scheduled_time = scheduled_time || existing.scheduled_time;
+      duration = duration || existing.duration;
+    }
     const collision = await collidingSession({ sessionId: id, userId: existing.mentor_id, date: scheduled_date, time: scheduled_time, duration: duration });
     if (collision) {
       throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time}. Please try another time slot.`);
