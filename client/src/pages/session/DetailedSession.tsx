@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { ConfirmationModal } from "../../component/ConfirmationModal.tsx";
 import Loading from "../../component/Loading.tsx";
@@ -238,6 +238,7 @@ const EditModal: React.FC<{
 const DetailedSession: React.FC = () => {
     const [session, setSession] = useState<DetailedSessionData | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [actionError, setActionError] = useState<string | null>(null);
     const [loading, setLoading] = useState<boolean>(true);
     const [showEditModal, setShowEditModal] = useState<boolean>(false);
     const [approving, setApproving] = useState<boolean>(false);
@@ -250,20 +251,41 @@ const DetailedSession: React.FC = () => {
     const currentUserRole = useUser((state) => state.role);
     const [scriptReady, setScriptReady] = useState<boolean>(false);
     const [, setInitPymt] = useState<PaymentInit | null>(null);
-    const sessionNumericId = decodeId(hash || "");
+    const sessionNumericId = useMemo(() => (hash ? decodeId(hash) : null), [hash]);
     const [currentTime, setCurrentTime] = useState<number>(() => Date.now());
 
+    const sessionTimes = useMemo(
+        () =>
+            session
+                ? getSessionStartAndEndTime(session.scheduled_date, session.scheduled_time, session.duration)
+                : null,
+        [session?.scheduled_date, session?.scheduled_time, session?.duration]
+    );
+
     useEffect(() => {
-        const timer = setInterval(() => {
-            setCurrentTime(Date.now());
-        }, 1000);
-        return () => clearInterval(timer);
-    }, []);
+        if (!sessionTimes) return;
+
+        const current = Date.now();
+        const MAX_TIMEOUT_MS = 2_147_483_647; // ~24.8 days browser setTimeout limit
+        const timers: ReturnType<typeof setTimeout>[] = [];
+
+        const msToStart = sessionTimes.startTime - current;
+        if (msToStart > 0 && msToStart <= MAX_TIMEOUT_MS) {
+            timers.push(setTimeout(() => setCurrentTime(Date.now()), msToStart));
+        }
+
+        const msToEnd = sessionTimes.endTime - current;
+        if (msToEnd > 0 && msToEnd <= MAX_TIMEOUT_MS) {
+            timers.push(setTimeout(() => setCurrentTime(Date.now()), msToEnd));
+        }
+
+        return () => timers.forEach(clearTimeout);
+    }, [sessionTimes]);
 
 
     useEffect(() => { // dummy
-        console.log("script Ready ",scriptReady) 
-    },[scriptReady])
+        console.log("script Ready ", scriptReady)
+    }, [scriptReady])
 
     useEffect(() => {
         if (!hash) {
@@ -272,15 +294,14 @@ const DetailedSession: React.FC = () => {
             return;
         }
 
-        const id = decodeId(hash);
-        if (!id) {
+        if (!sessionNumericId) {
             setError("Invalid session ID.");
             setLoading(false);
             return;
         }
 
         setLoading(true);
-        callApi(`/bookservice/get/${id}`, "GET")
+        callApi(`/bookservice/get/${sessionNumericId}`, "GET")
             .then(res => {
                 console.log("dtld session ", res);
                 if (res.data) {
@@ -295,7 +316,7 @@ const DetailedSession: React.FC = () => {
             .finally(() => {
                 setLoading(false);
             });
-    }, [hash]);
+    }, [hash, sessionNumericId]);
 
     // Role helpers
     const isMentor =
@@ -330,38 +351,44 @@ const DetailedSession: React.FC = () => {
             body.cost = parseFloat(formData.cost);
         }
         console.log("dtld session ", sessionNumericId, "\npayload ", body)
+        setActionError(null);
         const res = await callApi(`/bookservice/update/${sessionNumericId}`, "PATCH", body);
         console.log("Dtld sesn ", res)
-        if (res?.data) {
-            setSession(prev =>
-                prev
-                    ? {
-                        ...prev,
-                        scheduled_date: res.data.scheduled_date ?? prev.scheduled_date,
-                        scheduled_time: res.data.scheduled_time ?? prev.scheduled_time,
-                        duration: res.data.duration ?? prev.duration,
-                        cost: res.data.cost ?? prev.cost,
-                        approved_by_mentor: false,
-                    }
-                    : prev
-            );
+        if (res?.success === false || !res?.data) {
+            throw new Error(res?.message || "Failed to update session.");
         }
+        setSession(prev =>
+            prev
+                ? {
+                    ...prev,
+                    scheduled_date: res.data.scheduled_date ?? prev.scheduled_date,
+                    scheduled_time: res.data.scheduled_time ?? prev.scheduled_time,
+                    duration: res.data.duration ?? prev.duration,
+                    cost: res.data.cost ?? prev.cost,
+                    approved_by_mentor: false,
+                }
+                : prev
+        );
     };
 
     const handleApprove = async () => {
         if (!sessionNumericId || !session) return;
         setApproving(true);
+        setActionError(null);
         try {
             const res = await callApi(`/bookservice/update/${sessionNumericId}`, "PATCH", {
                 approved_by_mentor: true,
             });
-            if (res?.data) {
-                setSession(prev =>
-                    prev ? { ...prev, approved_by_mentor: true } : prev
-                );
+            if (res?.success === false || !res?.data) {
+                setActionError(res?.message || "Unable to approve session.");
+                return;
             }
-        } catch (err) {
+            setSession(prev =>
+                prev ? { ...prev, approved_by_mentor: true } : prev
+            );
+        } catch (err: any) {
             console.error("Approve failed:", err);
+            setActionError(err?.response?.data?.message || err?.message || "Approve failed");
         } finally {
             setApproving(false);
         }
@@ -370,15 +397,19 @@ const DetailedSession: React.FC = () => {
     const handleCancel = async () => {
         if (!sessionNumericId || !session) return;
         setCanceling(true);
+        setActionError(null);
         try {
             const res = await callApi(`/bookservice/update/${sessionNumericId}`, "PATCH", {
                 status: "CANCELED",
             });
-            if (res?.data) {
-                setSession(prev => prev ? { ...prev, status: "CANCELED" } : prev);
+            if (res?.success === false || !res?.data) {
+                setActionError(res?.message || "Unable to cancel session.");
+                return;
             }
+            setSession(prev => prev ? { ...prev, status: "CANCELED" } : prev);
         } catch (err: any) {
             console.error("Cancel failed:", err);
+            setActionError(err?.response?.data?.message || err?.message || "Cancel failed");
         } finally {
             setCanceling(false);
             setShowCancelConfirm(false);
@@ -387,21 +418,22 @@ const DetailedSession: React.FC = () => {
 
     const handlePayAndBook = async () => {
         if (!session) {
-            setError("No session data found");
+            setActionError("No session data found");
             return;
         }
 
         console.log("Checking session data before paybook ", session)
         setInitingPymt(true);
+        setActionError(null);
 
         try {
             const res = await callApi("/bookservice/pay-book", "POST", { sessionId: sessionNumericId, });
             console.log("initiate payment response: ", res.data);
-             console.log("initiate payment response: ", res);
+            console.log("initiate payment response: ", res);
 
             if (res?.success) {
                 setInitPymt(res.data);
-                setError(null);
+                setActionError(null);
                 const config = {
                     root: "", // this means exactly where shall the paytm payment pop up rise, if I put "#id_of_element", it will be visible inside that. the "" denotes that it will freeze the background , a pop up will rise.
                     flow: "DEFAULT",
@@ -432,15 +464,15 @@ const DetailedSession: React.FC = () => {
                 }
                 else {
                     console.log("Error ", res.message);
-                    setError(res.message);
+                    setActionError(res.message || "Payment gateway is not ready.");
                 }
             } else {
                 console.log("Error ", res?.message);
-                setError(res?.message || "Payment initiation failed");
+                setActionError(res?.message || "Payment initiation failed");
             }
         } catch (err: any) {
             console.log("Payment Error: ", err?.message);
-            setError(err?.message || "An unexpected error occurred during payment initiation.");
+            setActionError(err?.response?.data?.message || err?.message || "An unexpected error occurred during payment initiation.");
         } finally {
             setInitingPymt(false);
         }
@@ -491,10 +523,6 @@ const DetailedSession: React.FC = () => {
         };
     };
 
-    const sessionTimes = session
-        ? getSessionStartAndEndTime(session.scheduled_date, session.scheduled_time, session.duration)
-        : null;
-
     const isCallStatus =
         session?.status === "SCHEDULED" ||
         session?.status === "RESCHEDULED" ||
@@ -508,7 +536,7 @@ const DetailedSession: React.FC = () => {
 
     return (
         <>
-            <MakePayment setError={setError} onScriptReady={setScriptReady} />
+            <MakePayment setError={setActionError} onScriptReady={setScriptReady} />
 
 
             {showEditModal && (
@@ -662,11 +690,10 @@ const DetailedSession: React.FC = () => {
                                                     : "The call will be enabled when the session starts"
                                                 : "Join session (opens in a new tab)"
                                         }
-                                        className={`px-6 py-2.5 font-semibold rounded-lg shadow-md transition-all inline-flex items-center gap-2 ${
-                                            isJoinEnabled
+                                        className={`px-6 py-2.5 font-semibold rounded-lg shadow-md transition-all inline-flex items-center gap-2 ${isJoinEnabled
                                                 ? "bg-violet-600 hover:bg-violet-500 text-white hover:shadow-violet-600/30 cursor-pointer"
                                                 : "bg-gray-800 text-gray-500 border border-gray-700 cursor-not-allowed opacity-60 select-none"
-                                        }`}
+                                            }`}
                                     >
                                         <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
@@ -704,17 +731,34 @@ const DetailedSession: React.FC = () => {
                                         <button
                                             onClick={handlePayAndBook}
                                             disabled={disabled}
-                                            className={`ml-auto px-8 py-2.5 font-bold rounded-lg transition-all transform ${
-                                                active
+                                            className={`ml-auto px-8 py-2.5 font-bold rounded-lg transition-all transform ${active
                                                     ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_4px_14px_0_rgba(16,185,129,0.39)] hover:-translate-y-0.5"
                                                     : "bg-gray-700 text-gray-500 cursor-not-allowed opacity-70"
-                                            }`}
+                                                }`}
                                         >
                                             {label}
                                         </button>
                                     );
                                 })()}
                             </div>
+                        </div>
+                    )}
+
+                    {/* Small inline error display at the bottom of the page */}
+                    {actionError && (
+                        <div
+                            role="alert"
+                            className="flex items-center justify-between gap-3 bg-red-900/20 border border-red-800/50 text-red-400 text-sm px-4 py-3 rounded-xl"
+                        >
+                            <span>{actionError}</span>
+                            <button
+                                type="button"
+                                onClick={() => setActionError(null)}
+                                aria-label="Dismiss error"
+                                className="text-red-400/80 hover:text-red-300 text-xs font-semibold shrink-0"
+                            >
+                                ✕
+                            </button>
                         </div>
                     )}
 
