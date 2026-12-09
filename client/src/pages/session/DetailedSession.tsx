@@ -253,6 +253,7 @@ const DetailedSession: React.FC = () => {
     const [, setInitPymt] = useState<PaymentInit | null>(null);
     const sessionNumericId = useMemo(() => (hash ? decodeId(hash) : null), [hash]);
     const [currentTime, setCurrentTime] = useState<number>(() => Date.now());
+    const [calcdCstIncldngPltfrm, setCalcdCstIncldngPltfrm] = useState<number | null>(null);
 
     const sessionTimes = useMemo(
         () =>
@@ -281,11 +282,6 @@ const DetailedSession: React.FC = () => {
 
         return () => timers.forEach(clearTimeout);
     }, [sessionTimes]);
-
-
-    useEffect(() => { // dummy
-        console.log("script Ready ", scriptReady)
-    }, [scriptReady])
 
     useEffect(() => {
         if (!hash) {
@@ -318,23 +314,62 @@ const DetailedSession: React.FC = () => {
             });
     }, [hash, sessionNumericId]);
 
+    useEffect(() => {
+        if (!session?.duration || session.payment_done) {
+            setCalcdCstIncldngPltfrm(null);
+            return;
+        }
+
+        const isMentorUser =
+            currentUserRole === "MENTOR" &&
+            String(session.mentorRef.id) === String(currentUserId);
+        if (isMentorUser) {
+            setCalcdCstIncldngPltfrm(null);
+            return;
+        }
+
+        let cancelled = false;
+
+        callApi<{ success?: boolean; data?: number; message?: string }>(
+            `/bookservice/get-calculated-cost/${encodeURIComponent(session.duration)}`,
+            "GET"
+        )
+            .then((res) => {
+                if (cancelled) return;
+                const platformCharge = Number(res?.data);
+                if (res?.success === false || !Number.isFinite(platformCharge)) {
+                    setCalcdCstIncldngPltfrm(null);
+                    setActionError(res?.message || "Unable to fetch platform charge.");
+                    return;
+                }
+                const mentorCost = parseFloat(session.cost) || 0;
+                setCalcdCstIncldngPltfrm(Number((mentorCost + platformCharge).toFixed(2)));
+            })
+            .catch((err: any) => {
+                if (cancelled) return;
+                setCalcdCstIncldngPltfrm(null);
+                setActionError(
+                    err?.response?.data?.message ||
+                    err?.message ||
+                    "Unable to fetch platform charge."
+                );
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [session?.duration, session?.cost, session?.payment_done, session?.mentorRef?.id, currentUserId, currentUserRole]);
     // Role helpers
     const isMentor =
         currentUserRole === "MENTOR" &&
         !!session &&
         String(session.mentorRef.id) === String(currentUserId);
 
-    const canEdit =
-        !!session &&
-        session.status !== "CANCELED" &&
-        session.status !== "DONE" &&
-        session.status !== "ONGOING";
+    const canEdit = !!session && session.status !== "CANCELED" && session.status !== "DONE" && session.status !== "ONGOING" && session.status !== "SCHEDULED";
 
     // ── Handlers ─────────────────────────────────────────────────────────────────
 
     const handleSaveEdit = async (formData: EditFormState) => {
-
-
         if (!sessionNumericId || !session) return;
         console.log("FormData in  handleSaveEdit ", formData)
         const dateStr = formData.scheduled_date;
@@ -728,16 +763,23 @@ const DetailedSession: React.FC = () => {
                                 {!isMentor && !session.payment_done && (() => {
                                     const { label, disabled, active } = getPayButtonState();
                                     return (
-                                        <button
-                                            onClick={handlePayAndBook}
-                                            disabled={disabled}
-                                            className={`ml-auto px-8 py-2.5 font-bold rounded-lg transition-all transform ${active
-                                                    ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_4px_14px_0_rgba(16,185,129,0.39)] hover:-translate-y-0.5"
-                                                    : "bg-gray-700 text-gray-500 cursor-not-allowed opacity-70"
-                                                }`}
-                                        >
-                                            {label}
-                                        </button>
+                                        <div className="ml-auto flex flex-col items-end gap-1.5">
+                                            <button
+                                                onClick={handlePayAndBook}
+                                                disabled={disabled}
+                                                className={`px-8 py-2.5 font-bold rounded-lg transition-all transform ${active
+                                                        ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_4px_14px_0_rgba(16,185,129,0.39)] hover:-translate-y-0.5"
+                                                        : "bg-gray-700 text-gray-500 cursor-not-allowed opacity-70"
+                                                    }`}
+                                            >
+                                                {label}
+                                            </button>
+                                            {calcdCstIncldngPltfrm !== null && (
+                                                <p className="text-xs text-gray-400 text-right">
+                                                    Additional Rs. {(calcdCstIncldngPltfrm - (parseFloat(session.cost) || 0)).toFixed(2)} will be added as platform charge! (Total: {calcdCstIncldngPltfrm.toFixed(2)} {session.currency})
+                                                </p>
+                                            )}
+                                        </div>
                                     );
                                 })()}
                             </div>
