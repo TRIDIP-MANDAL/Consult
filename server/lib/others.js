@@ -100,4 +100,34 @@ const normalizeName = (name) => {
     .trim();                             // 7. Trim edges
 };
 
-export { purifyObject, sendMail, sendSMS, createAuditLog, normalizeName};
+const calculateCost = (minutes) => {
+  if (!minutes) {
+    throw new Error('Unable to calculate cost including platform charges');
+  }
+  
+  const participants = 2; // 1:1 call (mentor + user)
+  const durationMinutes = Number(minutes);
+
+  if (!Number.isFinite(durationMinutes) || durationMinutes <= 0) {
+    throw new Error(`Invalid call duration for cost calculation: ${minutes}`);
+  }
+
+  const usdRatePerMin = parseFloat(process.env.VIDEOSDK_CUSTOM_USD_RATE_PER_MIN_PER_PARTCPNT);
+  const usdToInrRate = parseFloat(process.env.VIDEOSDK_CUSTOM_USD_TO_INR_RATE_DURING_TOP_UP);
+  const othersCostPerMin = parseFloat(process.env.OTHERS_COST_PER_MINUTE);
+
+  if (
+    !Number.isFinite(usdRatePerMin) ||
+    !Number.isFinite(usdToInrRate) ||
+    !Number.isFinite(othersCostPerMin)
+  ) {
+    throw new Error('Call cost environment variables are missing or invalid.');
+  }
+
+  const videoSdkCostWithGst =
+    participants * durationMinutes * usdRatePerMin * usdToInrRate * 1.18;
+  const othersCost = othersCostPerMin * durationMinutes;
+  return Number(((videoSdkCostWithGst + othersCost)*1.025).toFixed(2));//1.025 included for (transaction  charge + GST)
+};
+
+export { purifyObject, sendMail, sendSMS, createAuditLog, normalizeName, calculateCost };

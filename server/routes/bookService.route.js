@@ -5,7 +5,8 @@ import {
   getAllServices,
   updateService,
   payAndBook,
-  getAvailabilityData
+  getAvailabilityData,
+  getCalculatedCostIncludingPlatformCharge
 } from "../controller/bookService.controller.js";
 import { protect, userRoute } from "../middleware/protectRoute.js";
 
@@ -16,14 +17,14 @@ bookService.post("/create/:mentorId", protect, userRoute, createServiceRequest);
 
 bookService.get("/get/:id", protect, userRoute, getServiceById);
 
-// Admin-only query: ?mentor_id=&user_id=
-bookService.get("/getall", protect, userRoute, getAllServices);// later
+bookService.get("/getall", protect, userRoute, getAllServices);// later// Admin-only query: ?mentor_id=&user_id=
 
-// ── UPDATE ───────────────────────────────────────────────────────────────────
-// USER   → reschedule (date/time/duration) when INITIATED; rate/opinion when DONE
-// MENTOR → update status (INITIATED→SCHEDULED|CANCELED, SCHEDULED→ONGOING, ONGOING→DONE)
-// ADMIN  → update any field freely
 bookService.patch("/update/:id", protect, userRoute, updateService);
-bookService.post("/pay-book",protect,userRoute,payAndBook);
+
+bookService.post("/pay-book", protect, userRoute, payAndBook);
+
 bookService.get("/get-availability/:id", getAvailabilityData);
+
+bookService.get("/get-calculated-cost/:duration", protect, userRoute, getCalculatedCostIncludingPlatformCharge);
+
 export default bookService;

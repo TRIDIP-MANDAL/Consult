@@ -1,4 +1,4 @@
-import { createAuditLog, sendMail } from '../lib/others.js';
+import { calculateCost, createAuditLog, sendMail } from '../lib/others.js';
 import {
   findMentorById,
   findUserEmailById,
@@ -349,10 +349,6 @@ const getSessionInterval = (dateInput, timeInput, durationInput) => {
 };
 
 const isCollision = ({ req_st, req_end, exist_start, exist_end }) => {
-  let req_dt_strt = new Date(req_st);
-  let req_dt_end = new Date(req_st);
-  let ACT_strt = new Date(req_st);
-  let ACT_end = new Date(req_st);
   if (exist_start <= req_st && req_end <= exist_end) return true;
   if (req_st <= exist_start && req_end <= exist_end && exist_start < req_end) return true;
   if (exist_start <= req_st && req_st < exist_end && exist_end <= req_end) return true;
@@ -403,14 +399,6 @@ const collidingSession = async ({ sessionId, userId, date, time, duration }) => 
 const gatAvailabilityData = async (userId) => {
   return findServicesByFilter(userId);
 }
-// ─── payBookService ───────────────────────────────────────────────────────────
-// Pay & Book flow for a consultancy session:
-// 1. Guard: session must be INITIATED + mentor-approved + not already paid
-// 2. Guard: prevent duplicate Order on double-click
-//    (block if an existing PENDING order is already linked)
-// 3. Atomically: create Order + link service.order_id in one DB transaction
-// 4. Call Paytm initiateTrnsctn — uses Order.public_id externally (never internal PK)
-// 5. Return { txnToken, order_public_id, mid } to client
 
 const payBookService = async (sessionId, authUser, ip) => {
   const service = await findServiceByIdSimple(sessionId);
@@ -430,20 +418,17 @@ const payBookService = async (sessionId, authUser, ip) => {
     throw new ValidationError('This session is already paid.');
   }
 
-  if (service.cost === 0) { // need to discuss, let them book it and do it for free // is not even possible (because platform fee and transaction fees are applicable). only possible by admin
-    // const updated = await prisma.consultancy_service.update({
-    //   where: { id: service.id },
-    //   data: { status: 'SCHEDULED' },
-    // });
-    // return ;   will check this flow carefully
-  }
-
   const collision = await collidingSession({ sessionId: sessionId, userId: service.mentor_id, date: service.scheduled_date, time: service.scheduled_time, duration: service.duration });
   if (collision) {
     throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time}. Please try another time slot.`);
   }
 
-  // here need to calculate the total cost including platform fees
+  const platformCost = calculateCost(service.duration);
+  const totalAmount = Number((Number(service.cost) + platformCost).toFixed(2));
+
+  if (totalAmount === 0) {
+    throw new ValidationError('For now there is no free session booking');
+  }
 
   if (service.order_id) {
     const existingOrder = await prisma.order.findUnique({
@@ -456,19 +441,19 @@ const payBookService = async (sessionId, authUser, ip) => {
     // If FAILED → fall through and create a fresh order (old one was detached by callback handler)
   }
 
-  let order;
+  let order, updatedService;
   await prisma.$transaction(async (tx) => {
     order = await tx.order.create({
       data: {
         user_id: BigInt(authUser.id),
         order_type: 'CONSULTANCY_SERVICE',
-        amount: service.cost,
+        amount: totalAmount,
         currency: service.currency,
         status: 'PENDING',
       },
     });
 
-    await tx.consultancy_service.update({
+    updatedService = await tx.consultancy_service.update({
       where: { id: service.id },
       data: { order_id: order.id },
     });
@@ -490,7 +475,16 @@ const payBookService = async (sessionId, authUser, ip) => {
     ip_address: ip,
   });
 
-  // create audit log for update in consultncy service
+  createAuditLog({
+    table_name: 'Consultancy_service',
+    record_id: service.id,
+    action: 'UPDATE',
+    previous_data: service,
+    updated_data: updatedService,
+    user_id: authUser.id,
+    role: authUser.role,
+    ip_address: ip
+  });
 
   return {
     txnToken,

@@ -1,5 +1,6 @@
 import { AppError } from '../exception/AppError.js';
 import * as bookServiceService from '../service/bookService.service.js';
+import { calculateCost } from '../lib/others.js'
 
 const handleError = (res, error, fallbackMsg) => {
   if (error instanceof AppError) {
@@ -111,4 +112,18 @@ const getAvailabilityData = async(req, res)=>{
   }
 }
 
-export { createServiceRequest, getServiceById, getAllServices, updateService, payAndBook, getAvailabilityData };
+const getCalculatedCostIncludingPlatformCharge = (req, res)=>{
+  try {
+    const duration = req?.params?.duration;
+    const calculatedCost = calculateCost(duration);
+    return res.status(200).json({
+      success: true,
+      message: 'Calculated cost fetched successfully.',
+      data: calculatedCost,
+    });
+  } catch (error) {
+    return handleError(res, error, 'Unable to fetch calculated cost.');
+  }
+}
+
+export { createServiceRequest, getServiceById, getAllServices, updateService, payAndBook, getAvailabilityData, getCalculatedCostIncludingPlatformCharge };
