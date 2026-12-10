@@ -1,0 +1,1 @@
+cd ./server && npx mocha test/Unit/session/addingAdtnlCost.test.js
