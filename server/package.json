@@ -5,7 +5,9 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "Integration_test": "mocha test/Integration/**/*.test.js --exit",
+    "curr_test": "mocha ./test/Integration/flow/feedback/feedback.test.js --exit"
   },
   "keywords": [],
   "author": "",
@@ -33,6 +35,7 @@
     "twilio": "^6.0.2"
   },
   "devDependencies": {
+    "esmock": "^3.0.0",
     "nodemon": "^3.1.11"
   }
 }
