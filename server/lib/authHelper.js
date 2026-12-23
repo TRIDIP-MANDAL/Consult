@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken'
 const generateToken = (data)=>{
-    const secret_key = process.env.JWT_SECRET || "any_harcoded_secretkey";
+    const secret_key = process.env.JWT_SECRET;
     return jwt.sign(data, secret_key); // required to add token expiration time
 }
 
