@@ -1,76 +1,72 @@
-import { React, useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { callApi } from '../config/api.ts';
 
-interface PymtData {
-    orderId: string;
-    txnToken: string;
-    success: boolean;
-    message: string;
+interface MakePaymentProps {
+  setError: (err: string) => void;
+  onScriptReady: (ready: boolean) => void;
 }
 
-const MakePayemnt: React.FC = () => {
-    const [error, setError] = useState<string | null>(null);
-    const [data, setData] = useState<any>(null);// add type with proper data
-    const [submitting, setSubmitting] = useState<boolean>(false);
+interface PreInitPayment {
+  mid: string;
+  baseHost:string;
+}
 
-    useEffect(() => {
-        const scriptId = "paytm_karo";
-        if (!document.getElementById(scriptId)) {
-            const script = document.createElement('script');
-            script.id = scriptId;
-            script.src = "https://secure.paytm.in/merchantpgpui/clientjs/merchantpg.js";
-            script.crossOrigin = ""; // need to know about this script attribute properly
-            document.body.appendChild(script);
-        }
-    }, [])
+const MakePayment: React.FC<MakePaymentProps> = ({ setError, onScriptReady }) => {
+  const [preInitPayment, setPreInitPayment] = useState<PreInitPayment | null>(null);
 
-    const initiatePayemnt = async () => {
-        try {
-            const res = await callApi("/payment/initiate", "POST", {});
-            console.log(res.data);
-            if (res.data.success) {
-                setData(res.data);
-                setError(null);
-                const config = {
-                    root: "", // this means exactly where shall the paytm payment pop up rise, if I put "#id_of_element", it will be visible inside that. the "" denotes that it will freeze the background , a pop up will rise.
-                    flow: "DEFAULT",
-                    data: {
-                        orderId: data.orderId,
-                        token: data.txnToken,
-                        tokenType: "TXN_TOKEN",
-                        amount: "1000.00" // amount need to be derieved from api call
-                    },
-                    handler: {
-                        notifyMerchant: function (eventName, data) {
-                            console.log("Paytm UI Event:", eventName, data);
-                        }
-                    }
-                };
+  useEffect(() => {
+    callApi("/payment/get-credentials", "GET")
+      .then(res => {
+        console.log("preInitPayment res", res);
+        if (res.success) {
+          setPreInitPayment(res.data);
+        }else {
+          console.log("Unable to get payment credentials ");
+          setError("Unable to get payment credentials ");
+        }
+      })
+      .catch(err => {
+        setError(err.message);
+      })
+  }, [])
 
-                // 4. Open the UI overlay
-                if (window.Paytm && window.Paytm.CheckoutJS) { // the Paytm key will be created by the script tag link.
-                    await window.Paytm.CheckoutJS.init(config);
-                    window.Paytm.CheckoutJS.invoke();
-                }
-                else {
-                    console.log("Error ", res.data.message);
-                    setError(res.data.message);
-                }
-            }
+  useEffect(() => {
+    console.log(preInitPayment, "preinitPayment preInitPayment")
+    if (preInitPayment) {
+      const scriptId = "paytm_karo";
+      const baseHost = preInitPayment.baseHost;
+      const mid = preInitPayment.mid;
+      if (document.getElementById(scriptId)) {
+        onScriptReady(true);
+        return;
+      }
+
+      const script = document.createElement('script');
+      script.id = scriptId;
+      // script.crossOrigin = "anonymous";
+       console.log("mid ", mid, " baseHost ", baseHost);
+      script.src = `${baseHost}/merchantpgpui/checkoutjs/merchants/${mid}.js`;
+      script.onload = () => onScriptReady(true);
+      script.onerror = (errorEvent) => {
+        console.error("Failed to load Paytm checkout script ", errorEvent);
+        onScriptReady(false);
+      };
+      document.body.appendChild(script);
+
+      return () => {
+        console.log("Unmount of script of paytm payment ")
+        const existingScript = document.getElementById(scriptId);
+        if (existingScript) {
+          document.body.removeChild(existingScript);
         }
-        catch (error) {
-            console.log("error after calling initiatepaymetn api call", error)
-            setError(error.message); // seterror
-        }
-        finally {
-            setSubmitting(false);
-        }
+      };
     }
+    else {
+      console.log("Not loaded pymt cred ");
+    }
+  }, [preInitPayment]);
 
-    return (
-        <>
-            <button onClick={initiatePayemnt} disabled={submitting}>{submitting ? "Creating Payment" : "initiatePayemnt"}</button>
-        </>
-    )
-}
-export default MakePayemnt;
+  return null;
+};
+
+export default MakePayment;
