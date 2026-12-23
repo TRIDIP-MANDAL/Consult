@@ -28,21 +28,37 @@ const BookSession: React.FC = () => {
     const [showSuccessPopup, setShowSuccessPopup] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [loading, setLoading] = useState<boolean>(false);
-    const todayStr = new Date().toISOString().split('T')[0];
+    const getLocalDateStr = (d: Date) =>
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-    const getLocalHHMM = (isoString: string) => {
-        const d = new Date(isoString);
-        return `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-    };
+    const getLocalHHMM = (d: Date) =>
+        `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
 
-    const minTime = mentorData?.available_from ? getLocalHHMM(mentorData.available_from) : null;
-    const maxTime = mentorData?.available_to ? getLocalHHMM(mentorData.available_to) : null;
+    const now = new Date();
+    const todayStr = getLocalDateStr(now);
+
+    const minTime = mentorData?.available_from ? getLocalHHMM(new Date(mentorData.available_from)) : null;
+    const maxTime = mentorData?.available_to ? getLocalHHMM(new Date(mentorData.available_to)) : null;
+    const currentHHMM = getLocalHHMM(now);
+    const effectiveMinTime =
+        scheduledDate === todayStr
+            ? (minTime && minTime > currentHHMM ? minTime : currentHHMM)
+            : minTime;
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setError(null);
-        if (scheduledDate < todayStr) {
+        const latestNow = new Date();
+        const latestTodayStr = getLocalDateStr(latestNow);
+
+        if (scheduledDate < latestTodayStr) {
             setError("Please select a date from today onwards.");
+            return;
+        }
+
+        const selectedDateTime = new Date(`${scheduledDate}T${scheduledTime}`);
+        if (Number.isNaN(selectedDateTime.getTime()) || selectedDateTime.getTime() <= latestNow.getTime()) {
+            setError("Please select a date and time in the future.");
             return;
         }
 
@@ -162,7 +178,7 @@ const BookSession: React.FC = () => {
                         <input
                             type="time"
                             required
-                            min={minTime || undefined}
+                            min={effectiveMinTime || undefined}
                             max={maxTime || undefined}
                             value={scheduledTime}
                             onChange={(e) => setScheduledTime(e.target.value)}
