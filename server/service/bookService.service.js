@@ -120,6 +120,8 @@ const createServiceRequest = async ({ authUser, mentorId, duration, scheduled_da
     throw new ValidationError('You cannot book a session with yourself.');
   }
 
+  assertFutureSessionTime(scheduled_date, scheduled_time, duration);
+
   const collision = await collidingSession({ userId: mentorId, date: scheduled_date, time: scheduled_time, duration: duration });
   if (collision) {
     throw new ValidationError(`Mentor already have session at the time you have selected e.g ${collision.date}, ${collision.time} to . Please try another time slot.`);
@@ -216,6 +218,14 @@ const updateService = async ({ id, authUser, body, ip }) => {
   let { duration, scheduled_date, scheduled_time, rating, opinion, approved_by_mentor, cost, status } = body;
   console.log('request body update ', body);
   const updateData = {};
+
+  if (status !== 'CANCELED' && (scheduled_date !== undefined || scheduled_time !== undefined || approved_by_mentor == true)) {
+    assertFutureSessionTime(
+      scheduled_date ?? existing.scheduled_date,
+      scheduled_time ?? existing.scheduled_time,
+      duration ?? existing.duration
+    );
+  }
 
   if (scheduled_date || scheduled_time || duration >= 0 || approved_by_mentor) {
     if (approved_by_mentor) {
@@ -348,6 +358,13 @@ const getSessionInterval = (dateInput, timeInput, durationInput) => {
   return { startMs, endMs };
 };
 
+const assertFutureSessionTime = (dateInput, timeInput, durationInput) => {
+  const { startMs } = getSessionInterval(dateInput, timeInput, durationInput);
+  if (startMs <= Date.now()) {
+    throw new ValidationError('Scheduled date and time must be in the future.');
+  }
+};
+
 const isCollision = ({ req_st, req_end, exist_start, exist_end }) => {
   if (exist_start <= req_st && req_end <= exist_end) return true;
   if (req_st <= exist_start && req_end <= exist_end && exist_start < req_end) return true;
@@ -417,6 +434,8 @@ const payBookService = async (sessionId, authUser, ip) => {
   if (service.payment_done) {
     throw new ValidationError('This session is already paid.');
   }
+
+  assertFutureSessionTime(service.scheduled_date, service.scheduled_time, service.duration);
 
   const collision = await collidingSession({ sessionId: sessionId, userId: service.mentor_id, date: service.scheduled_date, time: service.scheduled_time, duration: service.duration });
   if (collision) {
