@@ -82,6 +82,113 @@ const queryTxnStatus = async (orderPublicId) => {
     return data;
 };
 
+const syncOrderStatusFromPaytm = async (orderPublicId) => { // I also need to execute this function as a cornjob
+    if (!orderPublicId) throw new Error('Paytm sync: ORDERID missing');
+
+    // S2S status query (source of truth)
+    const statusData = await queryTxnStatus(orderPublicId);
+    const resultInfo = statusData?.body?.resultInfo;
+    const txnId      = statusData?.body?.txnId;      // Paytm TXNID — our idempotency key
+    const paytmStatus = resultInfo?.resultStatus;
+
+    if (!txnId) {
+        // No TXNID yet (e.g. PENDING / no attempt recorded) — do not write a Payments row
+        console.log(`Paytm sync for order ${orderPublicId}: no TXNID yet (status: ${paytmStatus})`);
+        return { ignored: true, reason: 'no_txn_id', orderPublicId, paytmStatus };
+    }
+
+    const order = await prisma.order.findUnique({
+        where: { public_id: orderPublicId },
+        include: {
+            service: true,
+            membership: true,
+        },
+    });
+
+    if (!order) {
+        console.error(`Paytm sync: order not found for public_id ${orderPublicId}`);
+        throw new Error(`Order not found: ${orderPublicId}`);
+    }
+
+    // Never downgrade an already-PAID order on delayed/out-of-order responses
+    if (order.status === 'PAID') {
+        console.log(`Paytm sync: order ${orderPublicId} is already PAID — skipping update`);
+        return { ignored: true, reason: 'already_paid', orderPublicId, paytmStatus: 'TXN_SUCCESS', txnId };
+    }
+
+    // Verify paid amount matches expected order amount
+    if (paytmStatus === 'TXN_SUCCESS' && statusData?.body?.txnAmount !== undefined) {
+        const paidAmount = Number(statusData.body.txnAmount);
+        const expectedAmount = Number(order.amount);
+        if (!Number.isFinite(paidAmount) || paidAmount !== expectedAmount) {
+            console.error(`Paytm sync: amount mismatch for order ${orderPublicId} (expected ${expectedAmount}, got ${paidAmount})`);
+            throw new Error(`Payment amount mismatch for order ${orderPublicId}`);
+        }
+    }
+
+    const paymentStatus = paytmStatus === 'TXN_SUCCESS' ? 'SUCCESS'
+        : paytmStatus === 'TXN_FAILURE' ? 'FAILED'
+        : 'PENDING';
+
+    // Atomic DB update: upsert payment + update order + update downstream service
+    await prisma.$transaction(async (tx) => {
+        await upsertPayment({
+            orderId: order.id,
+            userId: order.user_id,
+            amount: order.amount,
+            currency: order.currency,
+            status: paymentStatus,
+            gateway_txn_id: txnId,
+            paytm_response: statusData,
+        }, tx);
+
+        if (paytmStatus === 'TXN_SUCCESS') {
+            await tx.order.update({
+                where: { id: order.id },
+                data: { status: 'PAID' },
+            });
+
+            if (order.order_type === 'CONSULTANCY_SERVICE' && order.service) {
+                await tx.consultancy_service.update({
+                    where: { id: order.service.id },
+                    data: { status: 'SCHEDULED', payment_done: true },
+                });
+            } else if (order.order_type === 'MEMBERSHIP') {
+                // will be implemented 
+                console.log(`Membership activation for order ${orderPublicId} — handled by membership flow`);
+            }
+        } else if (paytmStatus === 'TXN_FAILURE') {
+            await tx.order.update({
+                where: { id: order.id },
+                data: { status: 'FAILED' },
+            });
+
+            if (order.order_type === 'CONSULTANCY_SERVICE' && order.service) {
+                // Only unlink if this failed order is still the active order on the service
+                await tx.consultancy_service.updateMany({
+                    where: { id: order.service.id, order_id: order.id },
+                    data: { order_id: null },
+                });
+            }
+        }
+    });
+
+    if (paytmStatus === 'TXN_SUCCESS') {
+        console.log(`Paytm sync: SUCCESS — order ${orderPublicId} marked PAID`);
+    } else if (paytmStatus === 'TXN_FAILURE') {
+        console.log(`Paytm sync: FAILED — order ${orderPublicId} marked FAILED`);
+    }
+
+    await redis.set(
+        `${orderPublicId}`,
+        JSON.stringify({ paytmStatus, userId: order.user_id.toString() }),
+        'EX',
+        60
+    );
+
+    return { processed: true, orderPublicId, paytmStatus, txnId };
+};
+
 const handleCallback = async (paytmResp) => {
     // ── Step 1: Verify checksum ──────────────────────────────────────────────
     console.log("paytm response to callbacl url : ", paytmResp);
@@ -98,100 +205,7 @@ const handleCallback = async (paytmResp) => {
     const orderPublicId = paytmResp.ORDERID;
     if (!orderPublicId) throw new Error('Paytm callback: ORDERID missing from payload');
 
-    // ── Step 2: S2S status query (source of truth) ───────────────────────────
-    const statusData = await queryTxnStatus(orderPublicId);
-    const resultInfo = statusData?.body?.resultInfo;
-    const txnId      = statusData?.body?.txnId;      // Paytm TXNID — our idempotency key
-    const paytmStatus = resultInfo?.resultStatus;
-
-    if (!txnId) {
-        // No TXNID yet (e.g. PENDING / no attempt recorded) — do not write a Payments row
-        console.log(`Paytm callback for order ${orderPublicId}: no TXNID yet (status: ${paytmStatus})`);
-        return { ignored: true, reason: 'no_txn_id', orderPublicId, paytmStatus };
-    }
-
-    // ── Step 3+4: Atomic DB update (find order, upsert payment, update status) ─
-    // Load order — join service or membership so we know what to update downstream
-    const order = await prisma.order.findFirst({  // this part is repetitive, might need to put in repository folder
-        where: { public_id: orderPublicId },
-        include: {
-            service: true,
-            membership: true,
-        },
-    });
-
-    if (!order) {
-        console.error(`Paytm callback: order not found for public_id ${orderPublicId}`);
-        throw new Error(`Order not found: ${orderPublicId}`);
-    }
-
-    const paymentStatus = paytmStatus === 'TXN_SUCCESS' ? 'SUCCESS'
-        : paytmStatus === 'TXN_FAILURE' ? 'FAILED'
-        : 'PENDING';
-
-    // Idempotent upsert — duplicate webhook calls with same TXNID are a no-op
-    await upsertPayment({
-        orderId: order.id,
-        userId: order.user_id,
-        amount: order.amount,
-        currency: order.currency,
-        status: paymentStatus,
-        gateway_txn_id: txnId,
-        paytm_response: statusData,
-    });
-
-    if (paytmStatus === 'TXN_SUCCESS') {
-        // Wrap all downstream writes in a single transaction
-        await prisma.$transaction(async (tx) => {
-            // Mark Order as PAID
-            await tx.order.update({
-                where: { id: order.id },
-                data: { status: 'PAID' },
-            });
-
-            if (order.order_type === 'CONSULTANCY_SERVICE' && order.service) {
-                // Mark session as SCHEDULED and payment done
-                await tx.consultancy_service.update({
-                    where: { id: order.service.id },
-                    data: { status: 'SCHEDULED', payment_done: true },
-                });
-            } else if (order.order_type === 'MEMBERSHIP') {
-                // Create Memberships row now (not before payment)
-                // plan_id must be on the order — stored in metadata or a separate join
-                // For now: memberships creation is handled if plan_id is stored on Order
-                // (handled by membership purchase flow — separate endpoint)
-                console.log(`Membership activation for order ${orderPublicId} — handled by membership flow`);
-            }
-        });
-
-        console.log(`Paytm callback: SUCCESS — order ${orderPublicId} marked PAID`);
-    } else if (paytmStatus === 'TXN_FAILURE') {
-
-        await prisma.$transaction(async (tx) => {
-            await tx.order.update({
-                where: { id: order.id },
-                data: { status: 'FAILED' },
-            });
-
-            if (order.order_type === 'CONSULTANCY_SERVICE' && order.service) {
-                await tx.consultancy_service.update({
-                    where: { id: order.service.id },
-                    data: { order_id: null },
-                });
-            }
-        });
-
-        console.log(`Paytm callback: FAILED — order ${orderPublicId} marked FAILED`);
-    }
-    const key = `${orderPublicId}`;
-    await redis.set(
-        key,
-        JSON.stringify({ paytmStatus, userId: order.user_id.toString() }),
-        'EX',
-        60
-    );
-
-    return { processed: true, orderPublicId, paytmStatus, txnId };
+    return syncOrderStatusFromPaytm(orderPublicId);
 };
 
 
@@ -246,4 +260,4 @@ const getPymtStatus = async (orderId, userId, userRole) => {
 };
 
 
-export { initiateTrnsctn, handleCallback, getPymtStatus };
+export { initiateTrnsctn, handleCallback, getPymtStatus, syncOrderStatusFromPaytm };

@@ -14,7 +14,7 @@ import {
   NotFoundError,
   ForbiddenError,
 } from '../exception/AppError.js';
-import { initiateTrnsctn } from './payment.service.js';
+import { initiateTrnsctn, syncOrderStatusFromPaytm } from './payment.service.js';
 import prisma from '../model/db.js';
 
 // ─── Mail helper ──────────────────────────────────────────────────────────────
@@ -455,7 +455,15 @@ const payBookService = async (sessionId, authUser, ip) => {
       select: { status: true, public_id: true },
     });
     if (existingOrder && existingOrder.status === 'PENDING') {
-      throw new ValidationError('A payment is already in progress for this session. Please let it be completed before retrying.');
+      const syncResult = await syncOrderStatusFromPaytm(existingOrder.public_id);
+
+      if (syncResult?.paytmStatus === 'TXN_SUCCESS') {
+        throw new ValidationError('This session is already paid.');
+      }
+      if (syncResult?.paytmStatus !== 'TXN_FAILURE') {
+        throw new ValidationError('A payment is already in progress for this session. Please let it be completed before retrying.');
+      }
+      // If TXN_FAILURE → syncOrderStatusFromPaytm marked Order FAILED & detached order_id; fall through to create a fresh order
     }
     // If FAILED → fall through and create a fresh order (old one was detached by callback handler)
   }
