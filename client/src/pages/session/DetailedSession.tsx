@@ -703,6 +703,28 @@ const DetailedSession: React.FC = () => {
                     {session.status !== "CANCELED" && session.status !== "DONE" && (
                         <div className="bg-gray-900 border border-gray-800 rounded-2xl p-6 shadow-xl">
                             <h3 className="text-lg font-semibold text-gray-100 mb-4 border-b border-gray-800 pb-3">Actions</h3>
+
+                            {!isMentor && !session.payment_done && (
+                                <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-yellow-500/20 bg-yellow-500/10 px-4 py-3 text-xs leading-relaxed text-yellow-400">
+                                    <svg
+                                        className="mt-0.5 h-4 w-4 shrink-0 text-yellow-400"
+                                        fill="none"
+                                        viewBox="0 0 24 24"
+                                        stroke="currentColor"
+                                    >
+                                        <path
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                            strokeWidth={2}
+                                            d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"
+                                        />
+                                    </svg>
+                                    <p>
+                                        <span className="font-semibold">Caution:</span> After payment, if money was debited from your bank account, then just click on the Pay &amp; Book button again — don&apos;t pay again. If it is still asking for payment, contact us. If payment was not updated instantly, refresh the page.
+                                    </p>
+                                </div>
+                            )}
+
                             <div className="flex flex-wrap gap-4">
                                 {/* Join Button — visible for SCHEDULED / RESCHEDULED / ONGOING */}
                                 {isCallStatus && (
